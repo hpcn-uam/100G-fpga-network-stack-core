@@ -22,6 +22,10 @@ module size_checker_backpressure_tb;
 
   reg [579:0] stalled_payload;
   integer beat_id = 0;
+  integer error_count = 0;
+
+  // Keeps packets apart in the waveform.
+  localparam integer IDLE_CYCLES = 15;
 
   always #5 clk = ~clk;
 
@@ -64,6 +68,13 @@ module size_checker_backpressure_tb;
     end
   endfunction
 
+  task automatic check(input bit ok, input string msg);
+    if (!ok) begin
+      $error("beat %0d: %s", beat_id, msg);
+      error_count = error_count + 1;
+    end
+  endtask
+
   task automatic send_beat(
     input integer valid_bytes,
     input reg last,
@@ -80,25 +91,26 @@ module size_checker_backpressure_tb;
       m_axis_tready = (stall_cycles == 0);
       #1;
 
-      if (!m_axis_tvalid || m_axis_tkeep !== expected_keep)
-        $fatal(1, "unexpected output mask for %0d-byte beat", valid_bytes);
-      if (m_axis_tdata !== s_axis_tdata || m_axis_tlast !== last)
-        $fatal(1, "output payload does not match the input beat");
+      check(m_axis_tvalid && m_axis_tkeep === expected_keep,
+        $sformatf("unexpected output mask for %0d-byte beat: got %h, expected %h",
+                  valid_bytes, m_axis_tkeep, expected_keep));
+      check(m_axis_tdata === s_axis_tdata && m_axis_tlast === last,
+        "output payload does not match the input beat");
       stalled_payload = output_payload();
 
       for (cycle = 0; cycle < stall_cycles; cycle = cycle + 1) begin
         @(posedge clk);
         #1;
-        if (output_payload() !== stalled_payload)
-          $fatal(1, "AXI output changed during stall cycle %0d", cycle);
+        check(output_payload() === stalled_payload,
+          $sformatf("AXI output changed during stall cycle %0d", cycle));
       end
 
       if (stall_cycles != 0) begin
         @(negedge clk);
         m_axis_tready = 1'b1;
         #1;
-        if (output_payload() !== stalled_payload)
-          $fatal(1, "AXI output changed when TREADY was released");
+        check(output_payload() === stalled_payload,
+          "AXI output changed when TREADY was released");
       end
 
       @(posedge clk);
@@ -125,7 +137,7 @@ module size_checker_backpressure_tb;
       else
         send_beat(beat_bytes, 1'b1, stall_cycles, keep_mask(beat_bytes));
 
-      @(posedge clk);
+      repeat (IDLE_CYCLES) @(posedge clk);
     end
   endtask
 
@@ -140,6 +152,10 @@ module size_checker_backpressure_tb;
     s_axis_tdest = 1'b1;
     s_axis_tuser = 1'b1;
 
+    // Short packets under backpressure: these fail without the TKEEP padding fix
+    send_packet(50, 1);
+    send_packet(50, 3);
+
     send_packet(60, 0);
     send_packet(62, 0);
     send_packet(50, 0);
@@ -147,14 +163,13 @@ module size_checker_backpressure_tb;
 
     send_packet(60, 1);
     send_packet(62, 1);
-    send_packet(50, 1);
     send_packet(133, 1);
 
     send_packet(60, 3);
     send_packet(62, 3);
-    send_packet(50, 3);
     send_packet(133, 3);
 
+    if (error_count != 0) $fatal(1, "FAIL: %0d check(s) failed", error_count);
     $display("PASS: all 12 size and backpressure cases are stable");
     $finish;
   end
